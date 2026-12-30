@@ -162,9 +162,138 @@ function maxAreaQuadOnHull(hull: Point[]): DocumentQuad | undefined {
 }
 
 /**
- * Cue A: Multi-channel (RGB color distance + luminance) paper-vs-desk segmentation.
- * Excels at A4 paper or book pages placed on dark, wooden, matte grey, or colored desks,
- * even with dense printed text or a finger holding one corner.
+ * Fit the 4 true straight paper edges directly from the paper component's outer boundary
+ * using outward normal classification + Hough line voting (fitEdges) + Mask IoU scoring.
+ * Unlike a convex hull, this cleanly slices off any touching white pillow/clutter ear!
+ */
+function fitQuadFromMaskBoundary(
+  labels: Int32Array,
+  bestLabel: number,
+  w: number,
+  h: number,
+): DocumentQuad | undefined {
+  const sidePts: Point[][] = [[], [], [], []]; // 0:top, 1:right, 2:bottom, 3:left
+  const isIn = (x: number, y: number) =>
+    x >= 0 && x < w && y >= 0 && y < h && labels[y * w + x] === bestLabel ? 1 : 0;
+
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const idx = y * w + x;
+      if (labels[idx] !== bestLabel) continue;
+      if (
+        labels[idx - 1] === bestLabel && labels[idx + 1] === bestLabel &&
+        labels[idx - w] === bestLabel && labels[idx + w] === bestLabel
+      ) continue;
+      // Compute smooth outward normal over 5x5 neighborhood
+      let gx = 0, gy = 0;
+      for (let dy = -2; dy <= 2; dy++) {
+        for (let dx = -2; dx <= 2; dx++) {
+          const v = isIn(x + dx, y + dy);
+          gx -= dx * v;
+          gy -= dy * v;
+        }
+      }
+      if (gx === 0 && gy === 0) continue;
+      if (Math.abs(gy) >= Math.abs(gx)) {
+        if (gy < 0) sidePts[0].push({ x, y }); // Top edge (normal points up)
+        else sidePts[2].push({ x, y });        // Bottom edge (normal points down)
+      } else {
+        if (gx > 0) sidePts[1].push({ x: y, y: x }); // Right edge (u=y, v=x for fitEdges)
+        else sidePts[3].push({ x: y, y: x });        // Left edge (u=y, v=x for fitEdges)
+      }
+    }
+  }
+
+  const topLines = fitEdges(sidePts[0], w, h);
+  const rightLines = fitEdges(sidePts[1], h, w);
+  const bottomLines = fitEdges(sidePts[2], w, h);
+  const leftLines = fitEdges(sidePts[3], h, w);
+  if (!topLines.length || !rightLines.length || !bottomLines.length || !leftLines.length) {
+    return undefined;
+  }
+
+  // Evaluate candidate quads by true Mask IoU (sampled on a fast 3px stride)
+  const stride = 3;
+  let maskTotal = 0;
+  for (let y = 0; y < h; y += stride) {
+    for (let x = 0; x < w; x += stride) {
+      if (labels[y * w + x] === bestLabel) maskTotal++;
+    }
+  }
+  if (!maskTotal) return undefined;
+
+  let bestQuad: DocumentQuad | undefined;
+  let bestIou = 0;
+  for (const top of topLines) for (const right of rightLines)
+    for (const bottom of bottomLines) for (const left of leftLines) {
+      const q: DocumentQuad = [
+        intersection(top, left),
+        intersection(top, right),
+        intersection(bottom, right),
+        intersection(bottom, left),
+      ];
+      if (!q.every(p => p.x >= -w * 0.04 && p.x <= w * 1.04 && p.y >= -h * 0.04 && p.y <= h * 1.04)) {
+        continue;
+      }
+      // Require convex quad with decent angles
+      let valid = true;
+      for (let i = 0; i < 4; i++) {
+        const a = q[i], b = q[(i + 1) % 4], c = q[(i + 2) % 4];
+        const ab = distance(a, b), bc = distance(b, c);
+        if (ab < 0.16 * Math.min(w, h) || (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x) < 0.45 * ab * bc) {
+          valid = false;
+          break;
+        }
+      }
+      if (!valid) continue;
+
+      // Bounding box + fast half-plane point-in-quad IoU calculation
+      const minX = Math.max(0, Math.floor(Math.min(q[0].x, q[1].x, q[2].x, q[3].x)));
+      const maxX = Math.min(w - 1, Math.ceil(Math.max(q[0].x, q[1].x, q[2].x, q[3].x)));
+      const minY = Math.max(0, Math.floor(Math.min(q[0].y, q[1].y, q[2].y, q[3].y)));
+      const maxY = Math.min(h - 1, Math.ceil(Math.max(q[0].y, q[1].y, q[2].y, q[3].y)));
+      let inter = 0, quadPix = 0;
+      const e0x = q[1].x - q[0].x, e0y = q[1].y - q[0].y;
+      const e1x = q[2].x - q[1].x, e1y = q[2].y - q[1].y;
+      const e2x = q[3].x - q[2].x, e2y = q[3].y - q[2].y;
+      const e3x = q[0].x - q[3].x, e3y = q[0].y - q[3].y;
+      for (let y = minY; y <= maxY; y += stride) {
+        for (let x = minX; x <= maxX; x += stride) {
+          if (
+            e0x * (y - q[0].y) - e0y * (x - q[0].x) >= 0 &&
+            e1x * (y - q[1].y) - e1y * (x - q[1].x) >= 0 &&
+            e2x * (y - q[2].y) - e2y * (x - q[2].x) >= 0 &&
+            e3x * (y - q[3].y) - e3y * (x - q[3].x) >= 0
+          ) {
+            quadPix++;
+            if (labels[y * w + x] === bestLabel) inter++;
+          }
+        }
+      }
+      if (!quadPix) continue;
+      // Strongly penalize quad pixels that spill OUTSIDE the paper mask (wood/bed)!
+      const precision = inter / quadPix;
+      const iou = inter / (maskTotal + quadPix - inter);
+      const score = iou * (0.4 + 0.6 * precision);
+      if (precision >= 0.84 && score > bestIou) {
+        bestIou = score;
+        bestQuad = q;
+      }
+    }
+  return bestQuad;
+}
+
+/**
+ * Cue A (Primary): Center-Anchored Paper Color-Block Segmentation.
+ * 1. Samples the dominant bright paper tone inside the central viewing region
+ *    (ignoring dark printed text and colorful diagrams).
+ * 2. Matches pixels across the frame by illumination-invariant chromaticity
+ *    ((R-G, G-B) opponent tint) + luminance proximity to the center paper — so
+ *    wheat/wood desks AND green beds/blankets are rejected completely!
+ * 3. Fills enclosed text/chart holes inside the page, severs thin contact bridges
+ *    via morphological opening, and selects ONLY the single connected paper block
+ *    anchoring the center of the frame (ignoring unrelated white background clutter).
+ * 4. Fits 4 straight trimmed edges onto the paper boundary for crisp A4 corners.
  */
 function detectQuadByPaperSegmentation(
   rBuf: Uint8Array,
@@ -175,99 +304,173 @@ function detectQuadByPaperSegmentation(
   h: number,
 ): { quad: DocumentQuad; score: number } | undefined {
   const n = w * h;
-  // 1. Sample outer border ring (desk background)
-  const bgR: number[] = [], bgG: number[] = [], bgB: number[] = [], bgL: number[] = [];
+
+  // 1. Sample central subject region [28%..72%] to learn the true paper color under current light
+  const cx0 = Math.floor(w * 0.28), cx1 = Math.ceil(w * 0.72);
+  const cy0 = Math.floor(h * 0.28), cy1 = Math.ceil(h * 0.72);
+  const centerSamples: { r: number; g: number; b: number; l: number; chroma: number }[] = [];
+  for (let y = cy0; y < cy1; y += 2) {
+    for (let x = cx0; x < cx1; x += 2) {
+      const i = y * w + x;
+      const r = rBuf[i], g = gBuf[i], b = bBuf[i], l = gray[i];
+      const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+      centerSamples.push({ r, g, b, l, chroma });
+    }
+  }
+  if (centerSamples.length < 30) return undefined;
+
+  // Keep bright, reasonably neutral pixels in the center (the actual blank paper between text lines!)
+  const neutralCenter = centerSamples.filter(s => s.chroma <= 46);
+  const pool = neutralCenter.length >= centerSamples.length * 0.22 ? neutralCenter : centerSamples;
+  pool.sort((a, b) => a.l - b.l);
+  // Quantile [62%..92%] avoids dark ink, colored charts, and specular glare
+  const qStart = Math.floor(pool.length * 0.62);
+  const qEnd = Math.max(qStart + 1, Math.floor(pool.length * 0.92));
+  let sumR = 0, sumG = 0, sumB = 0, sumL = 0;
+  for (let k = qStart; k < qEnd; k++) {
+    sumR += pool[k].r; sumG += pool[k].g; sumB += pool[k].b; sumL += pool[k].l;
+  }
+  const qCount = qEnd - qStart;
+  const pR = sumR / qCount, pG = sumG / qCount, pB = sumB / qCount, pL = sumL / qCount;
+  if (pL < 85) return undefined; // Center is too dark to be a lit paper sheet
+
+  // Illumination-invariant normalized chromaticity of the paper: (rg, gb)
+  const pScale = Math.max(40, pR + pG + pB);
+  const pChR = pR / pScale, pChG = pG / pScale, pChB = pB / pScale;
+
+  // Estimate tight chromaticity spread among center paper pixels
+  const centerTintDists: number[] = [];
+  for (let k = qStart; k < qEnd; k++) {
+    const s = pool[k];
+    const sc = Math.max(40, s.r + s.g + s.b);
+    const d = Math.hypot(s.r / sc - pChR, s.g / sc - pChG, s.b / sc - pChB);
+    centerTintDists.push(d);
+  }
+  centerTintDists.sort((a, b) => a - b);
+  const paperTintTol = clamp((centerTintDists[Math.floor(centerTintDists.length * 0.85)] ?? 0.01) * 2.4 + 0.022, 0.028, 0.062);
+
+  // Measure outer border contrast against paper color (to calibrate adaptive luminance tolerance)
+  let borderSimilar = 0, borderTotal = 0;
   const marginX = Math.max(2, Math.round(w * 0.04));
   const marginY = Math.max(2, Math.round(h * 0.04));
+  const isPaperPixel = (i: number, lumaFloor: number, tintLimit: number) => {
+    const r = rBuf[i], g = gBuf[i], b = bBuf[i], l = gray[i];
+    if (l < lumaFloor) return false;
+    const sc = Math.max(40, r + g + b);
+    const tintDist = Math.hypot(r / sc - pChR, g / sc - pChG, b / sc - pChB);
+    if (tintDist > tintLimit) return false;
+    // Also reject pixels drastically darker or brighter-tinted than paper
+    const dr = r - pR, dg = g - pG, db = b - pB;
+    const rgbDist = Math.sqrt(dr * dr * 0.35 + dg * dg * 0.45 + db * db * 0.45);
+    // Allow uneven desk-lamp shadow across the sheet while rejecting dark grey/wood desks
+    return rgbDist < Math.max(58, pL * 0.42);
+  };
+
+  // Try strict-to-moderate paper thresholds; pick tighter tolerance if border is light-colored
+  let lumaFloor = Math.max(78, pL * 0.66);
   for (let y = 0; y < h; y++) {
     for (let x = 0; x < w; x++) {
       if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
-        const i = y * w + x;
-        bgR.push(rBuf[i]); bgG.push(gBuf[i]); bgB.push(bBuf[i]); bgL.push(gray[i]);
+        borderTotal++;
+        if (isPaperPixel(y * w + x, lumaFloor, paperTintTol)) borderSimilar++;
       }
     }
   }
-  if (!bgL.length) return undefined;
-  const median = (arr: number[]) => {
-    const s = [...arr].sort((a, b) => a - b);
-    return s[Math.floor(s.length * 0.5)];
+  // If >30% of the outer border also matched (e.g., light grey/cream table), tighten luma & tint!
+  let activeTintTol = paperTintTol;
+  if (borderTotal > 0 && borderSimilar / borderTotal > 0.3) {
+    lumaFloor = Math.max(lumaFloor, pL * 0.8);
+    activeTintTol = Math.min(paperTintTol, 0.026);
+  }
+
+  // 2. Build raw paper-color mask
+  const rawMask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (isPaperPixel(i, lumaFloor, activeTintTol)) rawMask[i] = 1;
+  }
+
+  // 3. Morphological helper (3x3 dilate/erode)
+  const dilate = (src: Uint8Array, rad: number) => {
+    const tmpX = new Uint8Array(n);
+    const out = new Uint8Array(n);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      let run = 0;
+      for (let x = 0; x < Math.min(rad, w); x++) run += src[row + x];
+      for (let x = 0; x < w; x++) {
+        if (x + rad < w) run += src[row + x + rad];
+        if (x - rad - 1 >= 0) run -= src[row + x - rad - 1];
+        if (run > 0) tmpX[row + x] = 1;
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      let run = 0;
+      for (let y = 0; y < Math.min(rad, h); y++) run += tmpX[y * w + x];
+      for (let y = 0; y < h; y++) {
+        if (y + rad < h) run += tmpX[(y + rad) * w + x];
+        if (y - rad - 1 >= 0) run -= tmpX[(y - rad - 1) * w + x];
+        if (run > 0) out[y * w + x] = 1;
+      }
+    }
+    return out;
   };
-  const mR = median(bgR), mG = median(bgG), mB = median(bgB), mL = median(bgL);
-  const bgChroma = Math.max(mR, mG, mB) - Math.min(mR, mG, mB);
+  const erode = (src: Uint8Array, rad: number) => {
+    const inv = new Uint8Array(n);
+    for (let i = 0; i < n; i++) inv[i] = src[i] ? 0 : 1;
+    const d = dilate(inv, rad);
+    for (let i = 0; i < n; i++) d[i] = d[i] ? 0 : 1;
+    return d;
+  };
 
-  // Compute robust color/luma spread of desk background
-  const borderDists: number[] = [];
-  for (let k = 0; k < bgR.length; k++) {
-    const dr = bgR[k] - mR, dg = bgG[k] - mG, db = bgB[k] - mB;
-    borderDists.push(Math.sqrt(dr * dr * 0.35 + dg * dg * 0.45 + db * db * 0.45));
-  }
-  borderDists.sort((a, b) => a - b);
-  const bgSpread = borderDists[Math.floor(borderDists.length * 0.78)] ?? 10;
+  // Close small gaps from dense text lines (rad=2), then open (rad=2) to sever thin bridges to background white clutter
+  const closed = erode(dilate(rawMask, 2), 2);
+  const opened = dilate(erode(closed, 2), 2);
 
-  // 2. Score every pixel for "bright neutral paper distinct from desk"
-  const score = new Float32Array(n);
-  let maxScore = 0;
-  for (let i = 0; i < n; i++) {
-    const r = rBuf[i], g = gBuf[i], b = bBuf[i], l = gray[i];
-    const dr = r - mR, dg = g - mG, db = b - mB;
-    const colorDist = Math.sqrt(dr * dr * 0.35 + dg * dg * 0.45 + db * db * 0.45);
-    const lumaGain = Math.max(0, l - mL);
-    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
-    // Paper is generally reasonably bright and less saturated than wood/colored desks
-    const brightFactor = smooth(75, 135, l);
-    const neutralBonus = bgChroma > 18 ? Math.max(0, bgChroma - chroma) * 0.55 : 0;
-    const s = (colorDist + lumaGain * 0.55 + neutralBonus) * (0.45 + 0.55 * brightFactor);
-    score[i] = s;
-    if (s > maxScore) maxScore = s;
-  }
-  if (maxScore < 20) return undefined;
-
-  // 3. Smooth score map (3x3 box blur x2) so printed text inside the page fills seamlessly
-  const tmp = new Float32Array(n);
-  blur(score, tmp, w, h, Math.max(2, Math.round(Math.min(w, h) * 0.018)));
-
-  // Adaptive threshold between desk background and bright paper foreground
-  const hist = new Uint32Array(256);
-  const invMax = 255 / Math.max(1, maxScore);
-  for (let i = 0; i < n; i++) hist[Math.min(255, Math.floor(score[i] * invMax))]++;
-  // Otsu threshold on score histogram
-  let totalWeight = 0, sumAll = 0;
-  for (let t = 0; t < 256; t++) { totalWeight += hist[t]; sumAll += t * hist[t]; }
-  let wB = 0, sumB = 0, bestVar = -1, otsuBin = 100;
-  for (let t = 0; t < 256; t++) {
-    wB += hist[t];
-    if (wB === 0) continue;
-    const wF = totalWeight - wB;
-    if (wF === 0) break;
-    sumB += t * hist[t];
-    const mB2 = sumB / wB;
-    const mF2 = (sumAll - sumB) / wF;
-    const between = wB * wF * (mB2 - mF2) * (mB2 - mF2);
-    if (between > bestVar) { bestVar = between; otsuBin = t; }
-  }
-  const thresh = Math.max(bgSpread * 1.45 + 10, (otsuBin / invMax) * 0.92, 16);
-
-  const mask = new Uint8Array(n);
-  for (let i = 0; i < n; i++) {
-    if (score[i] >= thresh) mask[i] = 1;
-  }
-
-  // 4. Find largest connected component (4-neighbor flood fill)
-  const labels = new Int32Array(n);
+  // Fill ALL interior holes (large photos/charts/diagrams enclosed completely inside the paper!)
+  // Flood-fill "outside" starting from all 0-pixels on the outer frame border
+  const outside = new Uint8Array(n);
   const queue = new Int32Array(n);
-  let bestLabel = 0, bestCount = 0;
+  let qHead = 0, qTail = 0;
+  for (let x = 0; x < w; x++) {
+    if (!opened[x]) { outside[x] = 1; queue[qTail++] = x; }
+    const bIdx = (h - 1) * w + x;
+    if (!opened[bIdx] && !outside[bIdx]) { outside[bIdx] = 1; queue[qTail++] = bIdx; }
+  }
+  for (let y = 1; y < h - 1; y++) {
+    const lIdx = y * w, rIdx = y * w + (w - 1);
+    if (!opened[lIdx] && !outside[lIdx]) { outside[lIdx] = 1; queue[qTail++] = lIdx; }
+    if (!opened[rIdx] && !outside[rIdx]) { outside[rIdx] = 1; queue[qTail++] = rIdx; }
+  }
+  while (qHead < qTail) {
+    const idx = queue[qHead++];
+    const x = idx % w, y = (idx - x) / w;
+    if (x > 0 && !opened[idx - 1] && !outside[idx - 1]) { outside[idx - 1] = 1; queue[qTail++] = idx - 1; }
+    if (x + 1 < w && !opened[idx + 1] && !outside[idx + 1]) { outside[idx + 1] = 1; queue[qTail++] = idx + 1; }
+    if (y > 0 && !opened[idx - w] && !outside[idx - w]) { outside[idx - w] = 1; queue[qTail++] = idx - w; }
+    if (y + 1 < h && !opened[idx + w] && !outside[idx + w]) { outside[idx + w] = 1; queue[qTail++] = idx + w; }
+  }
+  const mask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) mask[i] = outside[i] ? 0 : 1;
+
+  // 4. Connected components — strongly prioritize the single component anchored at the CENTER of the frame!
+  const labels = new Int32Array(n);
+  let bestLabel = 0, bestCount = 0, bestRank = 0;
   let nextLabel = 1;
+  const cXLo = Math.floor(w * 0.3), cXHi = Math.ceil(w * 0.7);
+  const cYLo = Math.floor(h * 0.3), cYHi = Math.ceil(h * 0.7);
+
   for (let i = 0; i < n; i++) {
     if (!mask[i] || labels[i]) continue;
     const label = nextLabel++;
     let head = 0, tail = 0;
     labels[i] = label;
     queue[tail++] = i;
-    let touchesAllFour = 0;
+    let centerHits = 0;
     let touchL = false, touchR = false, touchT = false, touchB = false;
     while (head < tail) {
       const idx = queue[head++];
       const x = idx % w, y = (idx - x) / w;
+      if (x >= cXLo && x < cXHi && y >= cYLo && y < cYHi) centerHits++;
       if (x === 0) touchL = true;
       if (x === w - 1) touchR = true;
       if (y === 0) touchT = true;
@@ -277,66 +480,69 @@ function detectQuadByPaperSegmentation(
       if (y > 0 && mask[idx - w] && !labels[idx - w]) { labels[idx - w] = label; queue[tail++] = idx - w; }
       if (y + 1 < h && mask[idx + w] && !labels[idx + w]) { labels[idx + w] = label; queue[tail++] = idx + w; }
     }
-    touchesAllFour = (touchL ? 1 : 0) + (touchR ? 1 : 0) + (touchT ? 1 : 0) + (touchB ? 1 : 0);
-    // Reject full-frame background flood or tiny noise
-    if (touchesAllFour === 4 && tail > n * 0.9) continue;
-    if (tail > bestCount) { bestCount = tail; bestLabel = label; }
+    const touchesAllFour = (touchL ? 1 : 0) + (touchR ? 1 : 0) + (touchT ? 1 : 0) + (touchB ? 1 : 0);
+    if (touchesAllFour === 4 && tail > n * 0.88) continue;
+    // Must overlap the central subject zone so background white pillows/walls are ignored!
+    if (centerHits < 12) continue;
+    const rank = centerHits * 3 + tail;
+    if (rank > bestRank) { bestRank = rank; bestCount = tail; bestLabel = label; }
   }
 
   const areaFrac = bestCount / n;
-  if (!bestLabel || areaFrac < 0.1 || areaFrac > 0.95) return undefined;
+  if (!bestLabel || areaFrac < 0.08 || areaFrac > 0.94) return undefined;
 
-  // 5. Collect boundary pixels of largest component and fit max-area quad on convex hull
-  const boundary: Point[] = [];
-  for (let y = 0; y < h; y++) {
-    for (let x = 0; x < w; x++) {
-      const idx = y * w + x;
-      if (labels[idx] !== bestLabel) continue;
-      if (
-        x === 0 || x === w - 1 || y === 0 || y === h - 1 ||
-        labels[idx - 1] !== bestLabel || labels[idx + 1] !== bestLabel ||
-        labels[idx - w] !== bestLabel || labels[idx + w] !== bestLabel
-      ) {
-        boundary.push({ x, y });
+  // 5. Fit 4 straight paper edges via boundary-normal Hough lines + Mask IoU (slices off touching white clutter!),
+  // falling back to convex hull max-area quad only if Hough lines are incomplete.
+  let pxQuad = fitQuadFromMaskBoundary(labels, bestLabel, w, h);
+  if (!pxQuad) {
+    const boundary: Point[] = [];
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const idx = y * w + x;
+        if (labels[idx] !== bestLabel) continue;
+        if (
+          x === 0 || x === w - 1 || y === 0 || y === h - 1 ||
+          labels[idx - 1] !== bestLabel || labels[idx + 1] !== bestLabel ||
+          labels[idx - w] !== bestLabel || labels[idx + w] !== bestLabel
+        ) {
+          boundary.push({ x, y });
+        }
       }
     }
+    pxQuad = maxAreaQuadOnHull(convexHull(boundary));
   }
-  const hull = convexHull(boundary);
-  const pxQuad = maxAreaQuadOnHull(hull);
   if (!pxQuad) return undefined;
 
   const qArea = quadArea(pxQuad);
-  if (qArea < 0.1 * n || qArea > 0.96 * n) return undefined;
-  const fillRatio = bestCount / Math.max(1, qArea);
-  if (fillRatio < 0.72 || fillRatio > 1.15) return undefined;
+  if (qArea < 0.08 * n || qArea > 0.95 * n) return undefined;
+  const fillRatio = Math.min(1, bestCount / Math.max(1, qArea));
+  if (fillRatio < 0.68) return undefined;
 
-  // Verify reasonable angles (convex, not severely collapsed spike) and aspect ratio
   for (let i = 0; i < 4; i++) {
     const a = pxQuad[i], b = pxQuad[(i + 1) % 4], c = pxQuad[(i + 2) % 4];
     const ab = distance(a, b), bc = distance(b, c);
-    if (ab < 0.18 * Math.min(w, h)) return undefined;
+    if (ab < 0.16 * Math.min(w, h)) return undefined;
     const crossVal = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
-    if (crossVal < 0.45 * ab * bc) return undefined;
+    if (crossVal < 0.42 * ab * bc) return undefined;
   }
 
-  // Slight 0.4% inward inset so zero desk sliver leaks onto the cropped A4 edge
+  // Slight 0.5% inward inset so zero desk/bed sliver leaks onto the cropped edge
   const cx = pxQuad.reduce((s, p) => s + p.x, 0) / 4;
   const cy = pxQuad.reduce((s, p) => s + p.y, 0) / 4;
   const normalized = pxQuad.map(p => ({
-    x: clamp((p.x + 0.5 - Math.sign(p.x - cx) * 0.6) / w),
-    y: clamp((p.y + 0.5 - Math.sign(p.y - cy) * 0.6) / h),
+    x: clamp((p.x + 0.5 - Math.sign(p.x - cx) * 0.8) / w),
+    y: clamp((p.y + 0.5 - Math.sign(p.y - cy) * 0.8) / h),
   })) as DocumentQuad;
   if (!validQuad(normalized)) return undefined;
 
-  // Prefer crisp rectangular A4/book ratios (~0.6 - 1.65) and high fill ratio
   const topW = distance(normalized[0], normalized[1]);
   const botW = distance(normalized[3], normalized[2]);
   const leftH = distance(normalized[0], normalized[3]);
   const rightH = distance(normalized[1], normalized[2]);
   const ratio = ((topW + botW) / 2) / Math.max(1e-4, (leftH + rightH) / 2);
-  if (ratio < 0.38 || ratio > 2.6) return undefined;
-  const a4Bonus = ratio >= 0.55 && ratio <= 1.75 ? 1.15 : 0.9;
-  return { quad: normalized, score: fillRatio * Math.min(areaFrac, 0.88) * a4Bonus * 4.5 };
+  if (ratio < 0.36 || ratio > 2.6) return undefined;
+  const a4Bonus = ratio >= 0.55 && ratio <= 1.75 ? 1.25 : 0.9;
+  return { quad: normalized, score: fillRatio * Math.min(areaFrac, 0.88) * a4Bonus * 5.2 };
 }
 
 export function detectQuadFromRgba(data: Pixels, width: number, height: number): DocumentQuad | undefined {
@@ -365,10 +571,13 @@ export function detectQuadFromRgba(data: Pixels, width: number, height: number):
     }
   }
 
-  // Cue A: Multi-channel paper segmentation (handles dark/wood/grey desks + dense text + fingers)
+  // Cue A (Primary): Center-Anchored Paper Color-Block Segmentation.
+  // Rejects multi-color backgrounds (wood desk + green bed/blanket) and disconnected
+  // white background clutter while locking cleanly onto the central A4 document sheet.
   const segCandidate = detectQuadByPaperSegmentation(rBuf, gBuf, bBuf, gray, w, h);
+  if (segCandidate) return segCandidate.quad;
 
-  // Cue B: Pre-smoothed multi-channel Sobel edge-line quad detector
+  // Cue B (Fallback for white-on-white / low-chroma scenes): Pre-smoothed multi-channel edge detector
   const smoothR = new Float32Array(rBuf);
   const smoothG = new Float32Array(gBuf);
   const smoothB = new Float32Array(bBuf);
@@ -488,15 +697,7 @@ export function detectQuadFromRgba(data: Pixels, width: number, height: number):
       }
   }
 
-  if (edgeCandidate && segCandidate) {
-    // Prefer edge-line precision when both succeed and agree strongly, otherwise higher score
-    const cornerDrift = edgeCandidate.quad.reduce(
-      (s, p, i) => s + distance(p, segCandidate.quad[i]),
-      0
-    );
-    return cornerDrift < 0.25 ? edgeCandidate.quad : (edgeCandidate.score >= segCandidate.score ? edgeCandidate.quad : segCandidate.quad);
-  }
-  return edgeCandidate?.quad ?? segCandidate?.quad;
+  return edgeCandidate?.quad;
 }
 
 function projectiveMap(quad: DocumentQuad, width: number, height: number) {

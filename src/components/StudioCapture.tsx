@@ -556,9 +556,13 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
           <div className={`studio-detect-pill ${screenQuad ? 'locked' : ''}`}>
             <span className="studio-detect-dot" />
             {screenQuad
-              ? '已框定文件邊緣 — 講「影相」自動裁走枱面'
-              : '對準 A4 文件或書頁，自動尋找邊框中…'}
+              ? '已鎖定中央紙張色塊 — 講「影相」自動裁出 A4'
+              : '將畫面正中對準紙張，自動鎖定白色紙塊中…'}
           </div>
+        )}
+
+        {mode === 'scan' && !cameraError && cameraReady && !screenQuad && (
+          <div className="studio-center-reticle" aria-hidden="true" />
         )}
 
         {quadPoints && screenQuad && mode === 'scan' && !cameraError && (
