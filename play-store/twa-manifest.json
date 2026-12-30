@@ -1,0 +1,60 @@
+{
+  "packageId": "com.folioscan.app",
+  "host": "folioscan.example.com",
+  "name": "FolioScan",
+  "launcherName": "FolioScan",
+  "display": "standalone",
+  "themeColor": "#0071e3",
+  "themeColorDark": "#121212",
+  "navigationColor": "#fdfdfd",
+  "navigationColorDark": "#121212",
+  "navigationDividerColor": "#ededf0",
+  "navigationDividerColorDark": "#2a2a2c",
+  "backgroundColor": "#fdfdfd",
+  "enableNotifications": false,
+  "startUrl": "/",
+  "iconUrl": "https://folioscan.example.com/icons/icon-512.png",
+  "maskableIconUrl": "https://folioscan.example.com/icons/icon-maskable-512.png",
+  "splashScreenFadeOutDuration": 250,
+  "signingKey": {
+    "path": "./play-store/folioscan-upload-key.jks",
+    "alias": "folioscan-upload"
+  },
+  "appVersionName": "1.0.0",
+  "appVersionCode": 1,
+  "shortcuts": [],
+  "generatorApp": "bubblewrap-cli",
+  "webManifestUrl": "https://folioscan.example.com/manifest.webmanifest",
+  "fallbackType": "customtabs",
+  "features": {
+    "locationDelegation": {
+      "enabled": false
+    },
+    "playBilling": {
+      "enabled": false
+    }
+  },
+  "alphaDependencies": {
+    "enabled": false
+  },
+  "enableSiteSettingsShortcut": true,
+  "isChromeOSOnly": false,
+  "isMetaQuest": false,
+  "fullScopeUrl": "https://folioscan.example.com/",
+  "minSdkVersion": 24,
+  "orientation": "default",
+  "fingerprints": [
+    {
+      "name": "Google Play App Signing Key",
+      "value": "REPLACE_WITH_PLAY_APP_SIGNING_SHA256_FINGERPRINT"
+    }
+  ],
+  "additionalTrustedOrigins": [],
+  "retainedBundles": [],
+  "protocolHandlers": [],
+  "fileHandlers": [],
+  "launchHandler": {},
+  "shareTarget": {},
+  "displayOverride": [],
+  "appVersion": "1.0.0"
+}

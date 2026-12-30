@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-HK">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=5"
+    />
+    <title>FolioScan 聲控文件掃描</title>
+    <meta
+      name="description"
+      content="100% 本機離線、零 AI 聲控文件掃描與錄影工具。支援廣東話語音操作、自動去陰影、保留彩圖及匯出 PDF。"
+    />
+    <link rel="manifest" href="./manifest.webmanifest" />
+    <link rel="icon" type="image/png" sizes="192x192" href="./icons/icon-192.png" />
+    <link rel="apple-touch-icon" href="./icons/icon-192.png" />
+    <meta name="theme-color" content="#fdfdfd" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#121212" media="(prefers-color-scheme: dark)" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+    <meta name="apple-mobile-web-app-title" content="FolioScan" />
+    <script>
+      (function () {
+        var resolved = 'light';
+        try {
+          var saved = localStorage.getItem('folioscan-theme');
+          if (saved === 'dark' || saved === 'light') {
+            resolved = saved;
+          } else if (
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches
+          ) {
+            resolved = 'dark';
+          }
+        } catch (e) {
+          if (
+            window.matchMedia &&
+            window.matchMedia('(prefers-color-scheme: dark)').matches
+          ) {
+            resolved = 'dark';
+          }
+        }
+        var root = document.documentElement;
+        root.setAttribute('data-theme', resolved);
+        root.style.colorScheme = resolved;
+        if (resolved === 'dark') {
+          root.style.backgroundColor = '#121212';
+          root.style.color = '#ffffff';
+        } else {
+          root.style.backgroundColor = '#fdfdfd';
+          root.style.color = '#0d0d0d';
+        }
+      })();
+    </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="./src/main.tsx"></script>
+  </body>
+</html>
