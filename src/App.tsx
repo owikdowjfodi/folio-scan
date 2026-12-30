@@ -236,7 +236,7 @@ export const App: React.FC = () => {
       blob: rawBlob,
       filter,
       quad,
-      autoDetectQuad: !quad && filter !== 'original',
+      autoDetectQuad: true,
     });
 
     const insertIdx = insertCursorRef.current;
@@ -249,7 +249,7 @@ export const App: React.FC = () => {
         thumbnailBlob: processed.thumbnailBlob,
         width: processed.width,
         height: processed.height,
-        quad: quad ?? processed.detectedQuad,
+        quad: processed.detectedQuad ?? quad,
         rotation: 0,
       },
       insertIdx
@@ -387,20 +387,24 @@ export const App: React.FC = () => {
   const handleReprocessPage = async (
     pageId: string,
     filter: ScanFilterMode,
-    rotation: 0 | 90 | 180 | 270
+    rotation: 0 | 90 | 180 | 270,
+    quadOverride?: { quad: DocumentQuad | undefined; autoDetectQuad?: boolean }
   ) => {
     const target = pages.find((p) => p.id === pageId);
     if (!target || !activeFolder) return;
+    const useQuad = quadOverride ? quadOverride.quad : target.quad;
+    const autoDetect = quadOverride?.autoDetectQuad ?? false;
     const processed = await processScanImage({
       blob: target.originalBlob,
       filter,
-      quad: target.quad,
+      quad: useQuad,
       rotation,
-      autoDetectQuad: false,
+      autoDetectQuad: autoDetect,
     });
     await updatePage(pageId, {
       filter,
       rotation,
+      quad: autoDetect ? processed.detectedQuad : useQuad,
       processedBlob: processed.processedBlob,
       thumbnailBlob: processed.thumbnailBlob,
       width: processed.width,

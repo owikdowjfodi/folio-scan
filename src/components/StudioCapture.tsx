@@ -68,6 +68,7 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
   onClose,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
+  const stageRef = useRef<HTMLDivElement>(null);
   const cameraRef = useRef<CameraController | null>(null);
   const voiceRef = useRef<VoiceController | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -79,6 +80,8 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
   const [torchSupported, setTorchSupported] = useState(false);
   const [torchOn, setTorchOn] = useState(false);
   const [detectedQuad, setDetectedQuad] = useState<DocumentQuad | undefined>(undefined);
+  const [screenQuad, setScreenQuad] = useState<DocumentQuad | undefined>(undefined);
+  const lastQuadAtRef = useRef<number>(0);
 
   const [voiceStatus, setVoiceStatus] = useState<VoiceEngineStatus>('idle');
   const [voiceEnabled, setVoiceEnabled] = useState(settings.voiceAutoListen);
@@ -160,10 +163,33 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
     };
   }, [startCameraStream]);
 
-  // Live lightweight document edge preview while in Scan mode
+  // Map normalized video-frame quad onto the visible stage box (accounting for object-fit: cover)
+  const projectQuadToStage = useCallback((quad: DocumentQuad | undefined): DocumentQuad | undefined => {
+    if (!quad) return undefined;
+    const videoEl = videoRef.current;
+    const stageEl = stageRef.current;
+    if (!videoEl || !stageEl || !videoEl.videoWidth || !videoEl.videoHeight) return quad;
+    const cw = stageEl.clientWidth;
+    const ch = stageEl.clientHeight;
+    if (!cw || !ch) return quad;
+    const vw = videoEl.videoWidth;
+    const vh = videoEl.videoHeight;
+    const scale = Math.max(cw / vw, ch / vh);
+    const drawnW = vw * scale;
+    const drawnH = vh * scale;
+    const offsetX = (cw - drawnW) / 2;
+    const offsetY = (ch - drawnH) / 2;
+    return quad.map((p) => ({
+      x: (p.x * drawnW + offsetX) / cw,
+      y: (p.y * drawnH + offsetY) / ch,
+    })) as DocumentQuad;
+  }, []);
+
+  // Live smooth Apple-Scanner-style document edge tracking while in Scan mode
   useEffect(() => {
     if (!cameraReady || mode !== 'scan' || recording) {
       setDetectedQuad(undefined);
+      setScreenQuad(undefined);
       return;
     }
     const timer = window.setInterval(() => {
@@ -172,10 +198,36 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
       if (!videoEl || !cam || capturingRef.current) return;
       const frame = cam.samplePreviewFrame(videoEl, 280);
       if (!frame) return;
-      setDetectedQuad(detectQuadPreview(frame));
-    }, 450);
+      const found = detectQuadPreview(frame);
+      const now = Date.now();
+      if (found) {
+        lastQuadAtRef.current = now;
+        const prev = quadRef.current;
+        let smoothed = found;
+        if (prev) {
+          const drift = prev.reduce(
+            (s, p, idx) => s + Math.hypot(p.x - found[idx].x, p.y - found[idx].y),
+            0
+          );
+          // Smooth jitter when hovering over the same sheet; snap fast if paper moved
+          if (drift < 0.35) {
+            smoothed = prev.map((p, idx) => ({
+              x: p.x * 0.55 + found[idx].x * 0.45,
+              y: p.y * 0.55 + found[idx].y * 0.45,
+            })) as DocumentQuad;
+          }
+        }
+        setDetectedQuad(smoothed);
+        setScreenQuad(projectQuadToStage(smoothed));
+      } else if (now - lastQuadAtRef.current > 750) {
+        setDetectedQuad(undefined);
+        setScreenQuad(undefined);
+      } else if (quadRef.current) {
+        setScreenQuad(projectQuadToStage(quadRef.current));
+      }
+    }, 170);
     return () => window.clearInterval(timer);
-  }, [cameraReady, mode, recording]);
+  }, [cameraReady, mode, recording, projectQuadToStage]);
 
   // Recording elapsed timer
   useEffect(() => {
@@ -414,8 +466,8 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
     return '廣東話聲控已暫停';
   })();
 
-  const quadPoints = detectedQuad
-    ? detectedQuad.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ')
+  const quadPoints = screenQuad
+    ? screenQuad.map((p) => `${(p.x * 100).toFixed(2)},${(p.y * 100).toFixed(2)}`).join(' ')
     : null;
 
   return (
@@ -490,7 +542,7 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
         </div>
       </header>
 
-      <div className="studio-stage">
+      <div className="studio-stage" ref={stageRef}>
         <video
           ref={videoRef}
           className="studio-video"
@@ -500,7 +552,16 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
           style={{ display: cameraError ? 'none' : 'block' }}
         />
 
-        {quadPoints && mode === 'scan' && !cameraError && (
+        {mode === 'scan' && !cameraError && cameraReady && (
+          <div className={`studio-detect-pill ${screenQuad ? 'locked' : ''}`}>
+            <span className="studio-detect-dot" />
+            {screenQuad
+              ? '已框定文件邊緣 — 講「影相」自動裁走枱面'
+              : '對準 A4 文件或書頁，自動尋找邊框中…'}
+          </div>
+        )}
+
+        {quadPoints && screenQuad && mode === 'scan' && !cameraError && (
           <svg
             className="studio-quad-svg"
             viewBox="0 0 100 100"
@@ -509,11 +570,22 @@ export const StudioCapture: React.FC<StudioCaptureProps> = ({
           >
             <polygon
               points={quadPoints}
-              fill="rgba(0, 113, 227, 0.12)"
-              stroke="#55cfff"
-              strokeWidth="0.6"
+              fill="rgba(0, 113, 227, 0.18)"
+              stroke="#38bdf8"
+              strokeWidth="0.7"
               strokeLinejoin="round"
             />
+            {screenQuad.map((pt, idx) => (
+              <circle
+                key={idx}
+                cx={(pt.x * 100).toFixed(2)}
+                cy={(pt.y * 100).toFixed(2)}
+                r="1.35"
+                fill="#ffffff"
+                stroke="#0071e3"
+                strokeWidth="0.45"
+              />
+            ))}
           </svg>
         )}
 

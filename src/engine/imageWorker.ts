@@ -66,43 +66,357 @@ function intersection(horizontal: Line, vertical: Line): Point {
   return { x, y: horizontal.slope * x + horizontal.intercept };
 }
 
+function quadArea(q: DocumentQuad): number {
+  let a = 0;
+  for (let i = 0; i < 4; i++) {
+    const p = q[i], n = q[(i + 1) % 4];
+    a += p.x * n.y - p.y * n.x;
+  }
+  return Math.abs(a) / 2;
+}
+
+function orderQuadClockwise(pts: Point[]): DocumentQuad {
+  const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+  const cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+  const sorted = [...pts].sort(
+    (a, b) => Math.atan2(a.y - cy, a.x - cx) - Math.atan2(b.y - cy, b.x - cx)
+  );
+  // Rotate so Top-Left (minimum x + y) is index 0
+  let tlIdx = 0, bestSum = Infinity;
+  for (let i = 0; i < sorted.length; i++) {
+    const s = sorted[i].x + sorted[i].y;
+    if (s < bestSum) { bestSum = s; tlIdx = i; }
+  }
+  return [
+    sorted[tlIdx],
+    sorted[(tlIdx + 1) % 4],
+    sorted[(tlIdx + 2) % 4],
+    sorted[(tlIdx + 3) % 4],
+  ];
+}
+
+function convexHull(points: Point[]): Point[] {
+  if (points.length <= 3) return points;
+  const pts = [...points].sort((a, b) => (a.x !== b.x ? a.x - b.x : a.y - b.y));
+  const cross = (o: Point, a: Point, b: Point) =>
+    (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+  const lower: Point[] = [];
+  for (const p of pts) {
+    while (lower.length >= 2 && cross(lower[lower.length - 2], lower[lower.length - 1], p) <= 0) {
+      lower.pop();
+    }
+    lower.push(p);
+  }
+  const upper: Point[] = [];
+  for (let i = pts.length - 1; i >= 0; i--) {
+    const p = pts[i];
+    while (upper.length >= 2 && cross(upper[upper.length - 2], upper[upper.length - 1], p) <= 0) {
+      upper.pop();
+    }
+    upper.push(p);
+  }
+  lower.pop();
+  upper.pop();
+  return lower.concat(upper);
+}
+
+/** Find the maximum-area quadrilateral whose vertices lie on a convex hull. */
+function maxAreaQuadOnHull(hull: Point[]): DocumentQuad | undefined {
+  const n = hull.length;
+  if (n < 4) return undefined;
+  if (n === 4) return orderQuadClockwise(hull);
+  // Thin very dense hulls uniformly to <= 48 vertices so O(n^3) stays < 0.3ms
+  let v = hull;
+  if (n > 48) {
+    v = [];
+    for (let i = 0; i < 48; i++) v.push(hull[Math.floor((i * n) / 48)]);
+  }
+  const m = v.length;
+  const triArea = (a: Point, b: Point, c: Point) =>
+    Math.abs((b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)) * 0.5;
+
+  let bestArea = 0;
+  let best: Point[] | undefined;
+  for (let i = 0; i < m - 2; i++) {
+    let a = (i + 1) % m;
+    let c = (i + 3) % m;
+    for (let j = i + 2; j < m; j++) {
+      if (i === 0 && j === m - 1) continue;
+      // Advance a between i..j to maximize tri(i, a, j)
+      if (a <= i) a = i + 1;
+      while (a + 1 < j && triArea(v[i], v[a + 1], v[j]) >= triArea(v[i], v[a], v[j])) a++;
+      // Advance c between j..i (wrapped) to maximize tri(j, c, i)
+      if (c <= j) c = (j + 1) % m;
+      const nextC = (idx: number) => (idx + 1) % m;
+      while (nextC(c) !== i && triArea(v[j], v[nextC(c)], v[i]) >= triArea(v[j], v[c], v[i])) {
+        c = nextC(c);
+      }
+      const total = triArea(v[i], v[a], v[j]) + triArea(v[j], v[c], v[i]);
+      if (total > bestArea) {
+        bestArea = total;
+        best = [v[i], v[a], v[j], v[c]];
+      }
+    }
+  }
+  return best ? orderQuadClockwise(best) : undefined;
+}
+
+/**
+ * Cue A: Multi-channel (RGB color distance + luminance) paper-vs-desk segmentation.
+ * Excels at A4 paper or book pages placed on dark, wooden, matte grey, or colored desks,
+ * even with dense printed text or a finger holding one corner.
+ */
+function detectQuadByPaperSegmentation(
+  rBuf: Uint8Array,
+  gBuf: Uint8Array,
+  bBuf: Uint8Array,
+  gray: Uint8Array,
+  w: number,
+  h: number,
+): { quad: DocumentQuad; score: number } | undefined {
+  const n = w * h;
+  // 1. Sample outer border ring (desk background)
+  const bgR: number[] = [], bgG: number[] = [], bgB: number[] = [], bgL: number[] = [];
+  const marginX = Math.max(2, Math.round(w * 0.04));
+  const marginY = Math.max(2, Math.round(h * 0.04));
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      if (x < marginX || x >= w - marginX || y < marginY || y >= h - marginY) {
+        const i = y * w + x;
+        bgR.push(rBuf[i]); bgG.push(gBuf[i]); bgB.push(bBuf[i]); bgL.push(gray[i]);
+      }
+    }
+  }
+  if (!bgL.length) return undefined;
+  const median = (arr: number[]) => {
+    const s = [...arr].sort((a, b) => a - b);
+    return s[Math.floor(s.length * 0.5)];
+  };
+  const mR = median(bgR), mG = median(bgG), mB = median(bgB), mL = median(bgL);
+  const bgChroma = Math.max(mR, mG, mB) - Math.min(mR, mG, mB);
+
+  // Compute robust color/luma spread of desk background
+  const borderDists: number[] = [];
+  for (let k = 0; k < bgR.length; k++) {
+    const dr = bgR[k] - mR, dg = bgG[k] - mG, db = bgB[k] - mB;
+    borderDists.push(Math.sqrt(dr * dr * 0.35 + dg * dg * 0.45 + db * db * 0.45));
+  }
+  borderDists.sort((a, b) => a - b);
+  const bgSpread = borderDists[Math.floor(borderDists.length * 0.78)] ?? 10;
+
+  // 2. Score every pixel for "bright neutral paper distinct from desk"
+  const score = new Float32Array(n);
+  let maxScore = 0;
+  for (let i = 0; i < n; i++) {
+    const r = rBuf[i], g = gBuf[i], b = bBuf[i], l = gray[i];
+    const dr = r - mR, dg = g - mG, db = b - mB;
+    const colorDist = Math.sqrt(dr * dr * 0.35 + dg * dg * 0.45 + db * db * 0.45);
+    const lumaGain = Math.max(0, l - mL);
+    const chroma = Math.max(r, g, b) - Math.min(r, g, b);
+    // Paper is generally reasonably bright and less saturated than wood/colored desks
+    const brightFactor = smooth(75, 135, l);
+    const neutralBonus = bgChroma > 18 ? Math.max(0, bgChroma - chroma) * 0.55 : 0;
+    const s = (colorDist + lumaGain * 0.55 + neutralBonus) * (0.45 + 0.55 * brightFactor);
+    score[i] = s;
+    if (s > maxScore) maxScore = s;
+  }
+  if (maxScore < 20) return undefined;
+
+  // 3. Smooth score map (3x3 box blur x2) so printed text inside the page fills seamlessly
+  const tmp = new Float32Array(n);
+  blur(score, tmp, w, h, Math.max(2, Math.round(Math.min(w, h) * 0.018)));
+
+  // Adaptive threshold between desk background and bright paper foreground
+  const hist = new Uint32Array(256);
+  const invMax = 255 / Math.max(1, maxScore);
+  for (let i = 0; i < n; i++) hist[Math.min(255, Math.floor(score[i] * invMax))]++;
+  // Otsu threshold on score histogram
+  let totalWeight = 0, sumAll = 0;
+  for (let t = 0; t < 256; t++) { totalWeight += hist[t]; sumAll += t * hist[t]; }
+  let wB = 0, sumB = 0, bestVar = -1, otsuBin = 100;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t];
+    if (wB === 0) continue;
+    const wF = totalWeight - wB;
+    if (wF === 0) break;
+    sumB += t * hist[t];
+    const mB2 = sumB / wB;
+    const mF2 = (sumAll - sumB) / wF;
+    const between = wB * wF * (mB2 - mF2) * (mB2 - mF2);
+    if (between > bestVar) { bestVar = between; otsuBin = t; }
+  }
+  const thresh = Math.max(bgSpread * 1.45 + 10, (otsuBin / invMax) * 0.92, 16);
+
+  const mask = new Uint8Array(n);
+  for (let i = 0; i < n; i++) {
+    if (score[i] >= thresh) mask[i] = 1;
+  }
+
+  // 4. Find largest connected component (4-neighbor flood fill)
+  const labels = new Int32Array(n);
+  const queue = new Int32Array(n);
+  let bestLabel = 0, bestCount = 0;
+  let nextLabel = 1;
+  for (let i = 0; i < n; i++) {
+    if (!mask[i] || labels[i]) continue;
+    const label = nextLabel++;
+    let head = 0, tail = 0;
+    labels[i] = label;
+    queue[tail++] = i;
+    let touchesAllFour = 0;
+    let touchL = false, touchR = false, touchT = false, touchB = false;
+    while (head < tail) {
+      const idx = queue[head++];
+      const x = idx % w, y = (idx - x) / w;
+      if (x === 0) touchL = true;
+      if (x === w - 1) touchR = true;
+      if (y === 0) touchT = true;
+      if (y === h - 1) touchB = true;
+      if (x > 0 && mask[idx - 1] && !labels[idx - 1]) { labels[idx - 1] = label; queue[tail++] = idx - 1; }
+      if (x + 1 < w && mask[idx + 1] && !labels[idx + 1]) { labels[idx + 1] = label; queue[tail++] = idx + 1; }
+      if (y > 0 && mask[idx - w] && !labels[idx - w]) { labels[idx - w] = label; queue[tail++] = idx - w; }
+      if (y + 1 < h && mask[idx + w] && !labels[idx + w]) { labels[idx + w] = label; queue[tail++] = idx + w; }
+    }
+    touchesAllFour = (touchL ? 1 : 0) + (touchR ? 1 : 0) + (touchT ? 1 : 0) + (touchB ? 1 : 0);
+    // Reject full-frame background flood or tiny noise
+    if (touchesAllFour === 4 && tail > n * 0.9) continue;
+    if (tail > bestCount) { bestCount = tail; bestLabel = label; }
+  }
+
+  const areaFrac = bestCount / n;
+  if (!bestLabel || areaFrac < 0.1 || areaFrac > 0.95) return undefined;
+
+  // 5. Collect boundary pixels of largest component and fit max-area quad on convex hull
+  const boundary: Point[] = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const idx = y * w + x;
+      if (labels[idx] !== bestLabel) continue;
+      if (
+        x === 0 || x === w - 1 || y === 0 || y === h - 1 ||
+        labels[idx - 1] !== bestLabel || labels[idx + 1] !== bestLabel ||
+        labels[idx - w] !== bestLabel || labels[idx + w] !== bestLabel
+      ) {
+        boundary.push({ x, y });
+      }
+    }
+  }
+  const hull = convexHull(boundary);
+  const pxQuad = maxAreaQuadOnHull(hull);
+  if (!pxQuad) return undefined;
+
+  const qArea = quadArea(pxQuad);
+  if (qArea < 0.1 * n || qArea > 0.96 * n) return undefined;
+  const fillRatio = bestCount / Math.max(1, qArea);
+  if (fillRatio < 0.72 || fillRatio > 1.15) return undefined;
+
+  // Verify reasonable angles (convex, not severely collapsed spike) and aspect ratio
+  for (let i = 0; i < 4; i++) {
+    const a = pxQuad[i], b = pxQuad[(i + 1) % 4], c = pxQuad[(i + 2) % 4];
+    const ab = distance(a, b), bc = distance(b, c);
+    if (ab < 0.18 * Math.min(w, h)) return undefined;
+    const crossVal = (b.x - a.x) * (c.y - b.y) - (b.y - a.y) * (c.x - b.x);
+    if (crossVal < 0.45 * ab * bc) return undefined;
+  }
+
+  // Slight 0.4% inward inset so zero desk sliver leaks onto the cropped A4 edge
+  const cx = pxQuad.reduce((s, p) => s + p.x, 0) / 4;
+  const cy = pxQuad.reduce((s, p) => s + p.y, 0) / 4;
+  const normalized = pxQuad.map(p => ({
+    x: clamp((p.x + 0.5 - Math.sign(p.x - cx) * 0.6) / w),
+    y: clamp((p.y + 0.5 - Math.sign(p.y - cy) * 0.6) / h),
+  })) as DocumentQuad;
+  if (!validQuad(normalized)) return undefined;
+
+  // Prefer crisp rectangular A4/book ratios (~0.6 - 1.65) and high fill ratio
+  const topW = distance(normalized[0], normalized[1]);
+  const botW = distance(normalized[3], normalized[2]);
+  const leftH = distance(normalized[0], normalized[3]);
+  const rightH = distance(normalized[1], normalized[2]);
+  const ratio = ((topW + botW) / 2) / Math.max(1e-4, (leftH + rightH) / 2);
+  if (ratio < 0.38 || ratio > 2.6) return undefined;
+  const a4Bonus = ratio >= 0.55 && ratio <= 1.75 ? 1.15 : 0.9;
+  return { quad: normalized, score: fillRatio * Math.min(areaFrac, 0.88) * a4Bonus * 4.5 };
+}
+
 export function detectQuadFromRgba(data: Pixels, width: number, height: number): DocumentQuad | undefined {
-  const scale = Math.min(1, 360 / Math.max(width, height));
+  const scale = Math.min(1, 280 / Math.max(width, height));
   const w = Math.round(width * scale), h = Math.round(height * scale);
   if (Math.min(w, h) < 40) return;
+
+  const rBuf = new Uint8Array(w * h);
+  const gBuf = new Uint8Array(w * h);
+  const bBuf = new Uint8Array(w * h);
   const gray = new Uint8Array(w * h);
-  // Four samples per cell bound preview work even with a full-resolution frame.
+
+  // Four-point box average per cell suppresses sensor noise and fine text strokes
   for (let y = 0; y < h; y++) {
     const rowA = Math.floor((y + 0.25) * height / h) * width;
     const rowB = Math.floor((y + 0.75) * height / h) * width;
     for (let x = 0; x < w; x++) {
       const x1 = Math.floor((x + 0.25) * width / w), x2 = Math.floor((x + 0.75) * width / w);
       const a = (rowA + x1) * 4, b = (rowA + x2) * 4, c = (rowB + x1) * 4, d = (rowB + x2) * 4;
-      gray[y * w + x] = luma(
-        data[a] + data[b] + data[c] + data[d],
-        data[a + 1] + data[b + 1] + data[c + 1] + data[d + 1],
-        data[a + 2] + data[b + 2] + data[c + 2] + data[d + 2],
-      ) / 4;
+      const r = (data[a] + data[b] + data[c] + data[d]) >> 2;
+      const g = (data[a + 1] + data[b + 1] + data[c + 1] + data[d + 1]) >> 2;
+      const bl = (data[a + 2] + data[b + 2] + data[c + 2] + data[d + 2]) >> 2;
+      const idx = y * w + x;
+      rBuf[idx] = r; gBuf[idx] = g; bBuf[idx] = bl;
+      gray[idx] = luma(r, g, bl);
     }
   }
+
+  // Cue A: Multi-channel paper segmentation (handles dark/wood/grey desks + dense text + fingers)
+  const segCandidate = detectQuadByPaperSegmentation(rBuf, gBuf, bBuf, gray, w, h);
+
+  // Cue B: Pre-smoothed multi-channel Sobel edge-line quad detector
+  const smoothR = new Float32Array(rBuf);
+  const smoothG = new Float32Array(gBuf);
+  const smoothB = new Float32Array(bBuf);
+  const tmp = new Float32Array(w * h);
+  blur(smoothR, tmp, w, h, 1);
+  blur(smoothG, tmp, w, h, 1);
+  blur(smoothB, tmp, w, h, 1);
+
   const magnitude = new Uint16Array(w * h);
   const direction = new Int8Array(w * h);
-  let sum = 0, squares = 0;
+  const magHist = new Uint32Array(512);
+  let validMagCount = 0;
   for (let y = 1; y < h - 1; y++) {
     for (let x = 1; x < w - 1; x++) {
       const i = y * w + x;
-      const diag = gray[i + w + 1] - gray[i - w - 1];
-      const cross = gray[i - w + 1] - gray[i + w - 1];
-      const dx = diag + cross + 2 * (gray[i + 1] - gray[i - 1]);
-      const dy = diag - cross + 2 * (gray[i + w] - gray[i - w]);
-      const g = Math.sqrt(dx * dx + dy * dy);
-      magnitude[i] = g;
-      direction[i] = Math.abs(dx) > Math.abs(dy) ? (dx > 0 ? 3 : 1) : (dy > 0 ? 0 : 2);
-      sum += g; squares += g * g;
+      const sobel = (ch: Float32Array) => {
+        const diag = ch[i + w + 1] - ch[i - w - 1];
+        const cross = ch[i - w + 1] - ch[i + w - 1];
+        const dx = diag + cross + 2 * (ch[i + 1] - ch[i - 1]);
+        const dy = diag - cross + 2 * (ch[i + w] - ch[i - w]);
+        return { dx, dy, mag: Math.hypot(dx, dy) };
+      };
+      const sr = sobel(smoothR), sg = sobel(smoothG), sb = sobel(smoothB);
+      const bestCh = sr.mag >= sg.mag && sr.mag >= sb.mag ? sr : sg.mag >= sb.mag ? sg : sb;
+      const gVal = Math.min(511, Math.round(bestCh.mag));
+      magnitude[i] = gVal;
+      direction[i] = Math.abs(bestCh.dx) > Math.abs(bestCh.dy)
+        ? (bestCh.dx > 0 ? 3 : 1)
+        : (bestCh.dy > 0 ? 0 : 2);
+      magHist[gVal]++;
+      validMagCount++;
     }
   }
-  const mean = sum / gray.length;
-  const threshold = clamp(mean + 0.8 * Math.sqrt(Math.max(0, squares / gray.length - mean * mean)), 64, 210);
+  // Percentile threshold (top 18% of gradients, bounded [36, 130]) resists text-heavy pages
+  let acc = 0, pctBin = 48;
+  for (let b = 511; b >= 0; b--) {
+    acc += magHist[b];
+    if (acc >= validMagCount * 0.18) { pctBin = b; break; }
+  }
+  const threshold = clamp(pctBin, 36, 130);
+
+  const colorStep = (iIn: number, iOut: number) => {
+    const dr = rBuf[iIn] - rBuf[iOut];
+    const dg = gBuf[iIn] - gBuf[iOut];
+    const db = bBuf[iIn] - bBuf[iOut];
+    return Math.sqrt(dr * dr * 0.35 + dg * dg * 0.45 + db * db * 0.45);
+  };
+
   const edges = [0, 1, 2, 3].map(side => {
     const horizontal = side % 2 === 0;
     const length = horizontal ? w : h, depth = horizontal ? h : w;
@@ -110,14 +424,16 @@ export function detectQuadFromRgba(data: Pixels, width: number, height: number):
     const delta = (horizontal ? w : 1) * step;
     const points: Point[] = [];
     for (let u = 2; u < length - 2; u++) {
-      // Prefer the outer boundary. Consider a second edge behind small obstructions.
       let found = 0;
       for (let d = 2; d < depth * 0.57; d++) {
         const v = step > 0 ? d : depth - 1 - d;
         const i = horizontal ? v * w + u : u * w + v;
-        const g = magnitude[i];
-        if (g < threshold || direction[i] !== side || g <= magnitude[i - delta] || g < magnitude[i + delta]) continue;
-        if (gray[i + 2 * delta] < 95 || gray[i + 2 * delta] - gray[i - 2 * delta] < 24) continue;
+        const gVal = magnitude[i];
+        if (gVal < threshold || direction[i] !== side || gVal <= magnitude[i - delta] || gVal < magnitude[i + delta]) continue;
+        const insideIdx = i + 2 * delta, outsideIdx = i - 2 * delta;
+        if (insideIdx < 0 || insideIdx >= gray.length || outsideIdx < 0 || outsideIdx >= gray.length) continue;
+        const lumaDiff = gray[insideIdx] - gray[outsideIdx];
+        if (gray[insideIdx] < 85 || (lumaDiff < 12 && colorStep(insideIdx, outsideIdx) < 16)) continue;
         points.push({ x: u, y: v });
         if (++found >= 2) break;
         d += 4;
@@ -125,46 +441,62 @@ export function detectQuadFromRgba(data: Pixels, width: number, height: number):
     }
     return fitEdges(points, length, depth);
   });
-  if (edges.some(lines => !lines.length)) return;
 
-  const sample = (x: number, y: number) => gray[clamp(Math.round(y), 0, h - 1) * w + clamp(Math.round(x), 0, w - 1)];
-  let best: DocumentQuad | undefined, bestScore = 0;
-  for (const top of edges[0]) for (const right of edges[1])
-    for (const bottom of edges[2]) for (const left of edges[3]) {
-      const quad: DocumentQuad = [
-        intersection(top, left), intersection(top, right),
-        intersection(bottom, right), intersection(bottom, left),
-      ];
-      let area = 0, support = 0;
-      const plausible = quad.every((a, i) => {
-        const b = quad[(i + 1) % 4], c = quad[(i + 2) % 4];
-        const dx = b.x - a.x, dy = b.y - a.y, len = distance(a, b);
-        if (a.x < 1 || a.x > w - 2 || a.y < 1 || a.y > h - 2 || len < 0.26 * Math.min(w, h)) return false;
-        if (dx * (c.y - b.y) - dy * (c.x - b.x) < 0.65 * len * distance(b, c)) return false;
-        area += (a.x * b.y - a.y * b.x) / 2;
-        let hits = 0;
-        const nx = -dy / len, ny = dx / len;
-        for (let j = 0; j < 48; j++) {
-          const t = (j + 1) / 49;
-          const x = a.x + dx * t, y = a.y + dy * t;
-          const inside = sample(x + nx * 3, y + ny * 3);
-          const outside = sample(x - nx * 3, y - ny * 3);
-          const far = sample(x - nx * 12, y - ny * 12);
-          if (inside > 100 && inside - outside > 22 && inside - far > 14) hits++;
+  let edgeCandidate: { quad: DocumentQuad; score: number } | undefined;
+  if (!edges.some(lines => !lines.length)) {
+    const idxAt = (x: number, y: number) => clamp(Math.round(y), 0, h - 1) * w + clamp(Math.round(x), 0, w - 1);
+    let bestScore = 0;
+    for (const top of edges[0]) for (const right of edges[1])
+      for (const bottom of edges[2]) for (const left of edges[3]) {
+        const quad: DocumentQuad = [
+          intersection(top, left), intersection(top, right),
+          intersection(bottom, right), intersection(bottom, left),
+        ];
+        let area = 0, support = 0;
+        const plausible = quad.every((a, i) => {
+          const b = quad[(i + 1) % 4], c = quad[(i + 2) % 4];
+          const dx = b.x - a.x, dy = b.y - a.y, len = distance(a, b);
+          if (a.x < 0 || a.x > w - 1 || a.y < 0 || a.y > h - 1 || len < 0.2 * Math.min(w, h)) return false;
+          if (dx * (c.y - b.y) - dy * (c.x - b.x) < 0.5 * len * distance(b, c)) return false;
+          area += (a.x * b.y - a.y * b.x) / 2;
+          let hits = 0;
+          const nx = -dy / len, ny = dx / len;
+          for (let j = 0; j < 40; j++) {
+            const t = (j + 1) / 41;
+            const x = a.x + dx * t, y = a.y + dy * t;
+            const inIdx = idxAt(x + nx * 3, y + ny * 3);
+            const outIdx = idxAt(x - nx * 3, y - ny * 3);
+            const farIdx = idxAt(x - nx * 10, y - ny * 10);
+            const lDiff = gray[inIdx] - gray[outIdx];
+            const cDiff = colorStep(inIdx, outIdx);
+            const farDiff = colorStep(inIdx, farIdx);
+            if (gray[inIdx] > 85 && (lDiff > 12 || cDiff > 16) && (gray[inIdx] - gray[farIdx] > 8 || farDiff > 14)) hits++;
+          }
+          support += hits / 40;
+          return hits >= 22; // 55% edge tolerance handles fingers & book shadows
+        });
+        const areaFrac = area / (w * h);
+        if (!plausible || areaFrac < 0.12 || support < 2.6 || areaFrac * support <= bestScore) continue;
+        const normalized = quad.map(p => ({
+          x: clamp((p.x + 0.5) / w),
+          y: clamp((p.y + 0.5) / h),
+        })) as DocumentQuad;
+        if (validQuad(normalized)) {
+          bestScore = areaFrac * support;
+          edgeCandidate = { quad: normalized, score: bestScore };
         }
-        support += hits / 48;
-        return hits >= 33;
-      });
-      if (!plausible || area < 0.22 * w * h || support < 3.2 || area * support <= bestScore) continue;
-      // Outset by ~2 preview pixels to retain marginal ink and soften rounding error.
-      const cx = quad.reduce((s, p) => s + p.x, 0) / 4, cy = quad.reduce((s, p) => s + p.y, 0) / 4;
-      const normalized = quad.map(p => ({
-        x: clamp((p.x + 0.5 + Math.sign(p.x - cx) * 2) / w),
-        y: clamp((p.y + 0.5 + Math.sign(p.y - cy) * 2) / h),
-      })) as DocumentQuad;
-      if (validQuad(normalized)) { bestScore = area * support; best = normalized; }
-    }
-  return best;
+      }
+  }
+
+  if (edgeCandidate && segCandidate) {
+    // Prefer edge-line precision when both succeed and agree strongly, otherwise higher score
+    const cornerDrift = edgeCandidate.quad.reduce(
+      (s, p, i) => s + distance(p, segCandidate.quad[i]),
+      0
+    );
+    return cornerDrift < 0.25 ? edgeCandidate.quad : (edgeCandidate.score >= segCandidate.score ? edgeCandidate.quad : segCandidate.quad);
+  }
+  return edgeCandidate?.quad ?? segCandidate?.quad;
 }
 
 function projectiveMap(quad: DocumentQuad, width: number, height: number) {
@@ -509,9 +841,12 @@ function preparePage(source: ImageBitmap | HTMLImageElement, req: ProcessImageRe
   if (!Number.isFinite(max) || max < 1 || !width || !height) throw new RangeError('圖片尺寸無效。');
   const extent = Math.max(width, height);
   let quad = req.quad;
-  if (!quad && req.autoDetectQuad) {
+  if (req.autoDetectQuad) {
+    // Detect directly on the captured frame first to avoid preview-vs-photo aspect mismatch,
+    // falling back to a live preview quad if the captured frame was momentarily blurred.
     const preview = inspect(source, Math.min(1, 360 / extent));
-    quad = detectQuadFromRgba(preview.data, preview.width, preview.height);
+    const fresh = detectQuadFromRgba(preview.data, preview.width, preview.height);
+    quad = fresh ?? req.quad;
   }
   if (quad && validQuad(quad)) {
     // Read only the crop's bounding box at native resolution where possible.
